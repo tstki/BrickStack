@@ -193,6 +193,14 @@ ownership, catalog validation, quantity increment/set behavior, and CSRF.
 It requires ports 8080 and 8081 to be free and stops only the service processes
 it starts; its temporary database directory is removed afterward.
 
+Run `.\Test-BrickStack2Restore.ps1` to exercise a SQLite online backup and
+paired restore using the current Debug/Win64 backend and catalog. It refuses to
+run if port 8081 is occupied, starts an isolated backend, snapshots its user
+database with SQLite's backup API, pairs the exact catalog snapshot, restores
+into a separate directory, and verifies that the restored backend starts and
+retains the test collection. The isolated test directory is removed afterward.
+This is a recovery smoke test, not an automated backup/restore feature.
+
 The launcher opens a separate console window for each service. Press Ctrl+Break
 in a service's own window to request an orderly stop of that service; closing
 the console window also requests shutdown. Stopping the UI does not stop the

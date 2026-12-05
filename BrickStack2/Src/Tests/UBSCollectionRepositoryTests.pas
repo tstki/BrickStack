@@ -21,17 +21,37 @@ type
     procedure AddsUpdatesAndRemovesOnlyOwnerSets;
     procedure RemovingASetListRemovesItsSets;
     procedure AddsAndUpdatesOnlyOwnerLooseParts;
+    procedure ConcurrentlyIncrementsLoosePartQuantity;
     procedure RemovingAPartListRemovesItsLooseParts;
   end;
 
 implementation
 
 uses
+  System.Classes,
   System.IOUtils,
+  System.SyncObjs,
   System.SysUtils,
   UBSAdminBootstrap,
   UBSCollectionRepository,
   UBSDatabaseBootstrap;
+
+type
+  TLoosePartIncrementThread = class(TThread)
+  private
+    FDatabaseFile: string;
+    FUserID: Integer;
+    FPartListID: Integer;
+    FStartEvent: TEvent;
+    FIncrementCount: Integer;
+    FFailureMessage: string;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const ADatabaseFile: string; AUserID, APartListID,
+      AIncrementCount: Integer; AStartEvent: TEvent);
+    property FailureMessage: string read FFailureMessage;
+  end;
 
 function NewTestDirectory: string;
 begin
@@ -51,6 +71,36 @@ begin
   var Account := CreateUserAccount(ADatabaseFile, 'collection-owner',
     'Collection Owner', TemporaryPassword);
   AOtherID := Account.ID;
+end;
+
+constructor TLoosePartIncrementThread.Create(const ADatabaseFile: string;
+  AUserID, APartListID, AIncrementCount: Integer; AStartEvent: TEvent);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FDatabaseFile := ADatabaseFile;
+  FUserID := AUserID;
+  FPartListID := APartListID;
+  FIncrementCount := AIncrementCount;
+  FStartEvent := AStartEvent;
+end;
+
+procedure TLoosePartIncrementThread.Execute;
+begin
+  try
+    if FStartEvent.WaitFor(10000) <> wrSignaled then
+      raise Exception.Create('The concurrent increment test did not start.');
+    var Repository := TUserCollectionRepository.Create(FDatabaseFile);
+    try
+      for var I := 1 to FIncrementCount do
+        Repository.AddLoosePartForUser(FUserID, FPartListID, '3001', 4, 1);
+    finally
+      Repository.Free;
+    end;
+  except
+    on E: Exception do
+      FFailureMessage := E.ClassName + ': ' + E.Message;
+  end;
 end;
 
 procedure TUserCollectionRepositoryTests.ListsOnlyCollectionsOwnedByTheUser;
@@ -620,6 +670,60 @@ begin
         FoundPart));
       Check(not Repository.DeletePartListForUser(OwnerID, OtherPartList.ID),
         'A user must not remove another user''s part list');
+    finally
+      Repository.Free;
+    end;
+  finally
+    TDirectory.Delete(TestDirectory, True);
+  end;
+end;
+
+procedure TUserCollectionRepositoryTests.ConcurrentlyIncrementsLoosePartQuantity;
+begin
+  var TestDirectory := NewTestDirectory;
+  var DatabaseFile := TPath.Combine(TestDirectory, 'BrickStack.db');
+  try
+    InitializeBrickStackDatabase(DatabaseFile);
+    var OwnerID: Integer;
+    var OtherID: Integer;
+    CreateTestUsers(DatabaseFile, OwnerID, OtherID);
+    Check(OtherID > 0);
+    var Repository := TUserCollectionRepository.Create(DatabaseFile);
+    try
+      var Collection := Repository.CreateForUser(OwnerID,
+        'Concurrent loose parts');
+      var PartList := Repository.CreatePartListForUser(OwnerID,
+        Collection.ID, 'Concurrent parts');
+      var LoosePart := Repository.AddLoosePartForUser(OwnerID, PartList.ID,
+        '3001', 4, 1);
+      var StartEvent := TEvent.Create(nil, True, False, '');
+      var Threads: array[0..3] of TLoosePartIncrementThread;
+      try
+        for var I := Low(Threads) to High(Threads) do
+          Threads[I] := nil;
+        for var I := Low(Threads) to High(Threads) do
+          Threads[I] := TLoosePartIncrementThread.Create(DatabaseFile, OwnerID,
+            PartList.ID, 10, StartEvent);
+        for var Thread in Threads do
+          Thread.Start;
+        StartEvent.SetEvent;
+        for var Thread in Threads do
+          Thread.WaitFor;
+        for var Thread in Threads do
+          CheckEquals('', Thread.FailureMessage,
+            'Concurrent quantity increments must complete without errors');
+      finally
+        StartEvent.SetEvent;
+        for var Thread in Threads do
+          if Assigned(Thread) then
+            Thread.Free;
+        StartEvent.Free;
+      end;
+      var FoundPart: TLoosePart;
+      Check(Repository.TryGetLoosePartForUser(OwnerID, LoosePart.ID,
+        FoundPart));
+      CheckEquals(41, FoundPart.Quantity,
+        'Concurrent increments must not lose quantity updates');
     finally
       Repository.Free;
     end;

@@ -114,8 +114,12 @@ implementation
 uses
   System.IOUtils,
   System.Generics.Collections,
+  System.SyncObjs,
   FireDAC.Comp.Client,
   FireDAC.Stan.Param;
+
+var
+  GLoosePartWriteLock: TCriticalSection;
 
 constructor TUserCollectionRepository.Create(const ADatabaseFileName: string);
 begin
@@ -133,7 +137,21 @@ begin
     Result.DriverName := 'SQLite';
     Result.Params.Database := ADatabaseFileName;
     Result.Params.Values['ForeignKeys'] := 'Yes';
-    Result.Connected := True;
+    Result.Params.Values['SharedCache'] := 'No';
+    GLoosePartWriteLock.Acquire;
+    try
+      Result.Connected := True;
+      var Query := TFDQuery.Create(nil);
+      try
+        Query.Connection := Result;
+        Query.SQL.Text := 'PRAGMA busy_timeout = 10000';
+        Query.Open;
+      finally
+        Query.Free;
+      end;
+    finally
+      GLoosePartWriteLock.Release;
+    end;
   except
     Result.Free;
     raise;
@@ -1235,73 +1253,90 @@ begin
     var Query := TFDQuery.Create(nil);
     try
       Query.Connection := Connection;
-      Connection.StartTransaction;
+      GLoosePartWriteLock.Acquire;
       try
-        Query.SQL.Text :=
-          'SELECT lp.ID, lp.BSPartListID, lp.Part_num, lp.color_id, ' +
-          'lp.quantity FROM BSLooseParts lp ' +
-          'INNER JOIN BSPartLists pl ON pl.ID = lp.BSPartListID ' +
-          'INNER JOIN BSCollections c ON c.ID = pl.CollectionID ' +
-          'WHERE lp.BSPartListID = :PartListID AND lp.Part_num = :PartNumber ' +
-          'AND lp.color_id = :ColorID AND c.UserID = :UserID ' +
-          'ORDER BY lp.ID';
-        Query.ParamByName('PartListID').AsInteger := APartListID;
-        Query.ParamByName('PartNumber').AsString := APartNumber.Trim;
-        Query.ParamByName('ColorID').AsInteger := AColorID;
-        Query.ParamByName('UserID').AsInteger := AUserID;
-        Query.Open;
-        if not Query.Eof then begin
-          var ExistingPart := LoosePartFromQuery(Query);
-          if ExistingPart.Quantity > cMaximumLoosePartQuantity - AQuantity then
-            raise EArgumentOutOfRangeException.CreateFmt(
-              'Part quantity cannot exceed %d.', [cMaximumLoosePartQuantity]);
-          Query.Close;
+        Connection.StartTransaction;
+        try
           Query.SQL.Text :=
             'UPDATE BSLooseParts SET quantity = quantity + :AddedQuantity ' +
-            'WHERE ID = :LoosePartID AND EXISTS (' +
-            'SELECT 1 FROM BSPartLists pl ' +
+            'WHERE BSPartListID = :PartListID AND Part_num = :PartNumber ' +
+            'AND color_id = :ColorID AND quantity <= :MaximumExistingQuantity ' +
+            'AND EXISTS (SELECT 1 FROM BSPartLists pl ' +
             'INNER JOIN BSCollections c ON c.ID = pl.CollectionID ' +
             'WHERE pl.ID = BSLooseParts.BSPartListID AND c.UserID = :UserID)';
           Query.ParamByName('AddedQuantity').AsInteger := AQuantity;
-          Query.ParamByName('LoosePartID').AsInteger := ExistingPart.ID;
-          Query.ParamByName('UserID').AsInteger := AUserID;
-          Query.ExecSQL;
-          Query.SQL.Text :=
-            'SELECT ID, BSPartListID, Part_num, color_id, quantity ' +
-            'FROM BSLooseParts WHERE ID = :LoosePartID';
-          Query.ParamByName('LoosePartID').AsInteger := ExistingPart.ID;
-          Query.Open;
-        end else begin
-          Query.Close;
-          Query.SQL.Text :=
-            'INSERT INTO BSLooseParts ' +
-            '(BSPartListID, Part_num, color_id, quantity) ' +
-            'SELECT :InsertPartListID, :PartNumber, :ColorID, :Quantity ' +
-            'WHERE EXISTS (SELECT 1 FROM BSPartLists pl ' +
-            'INNER JOIN BSCollections c ON c.ID = pl.CollectionID ' +
-            'WHERE pl.ID = :OwnerPartListID AND c.UserID = :UserID)';
-          Query.ParamByName('InsertPartListID').AsInteger := APartListID;
+          Query.ParamByName('PartListID').AsInteger := APartListID;
           Query.ParamByName('PartNumber').AsString := APartNumber.Trim;
           Query.ParamByName('ColorID').AsInteger := AColorID;
-          Query.ParamByName('Quantity').AsInteger := AQuantity;
-          Query.ParamByName('OwnerPartListID').AsInteger := APartListID;
+          Query.ParamByName('MaximumExistingQuantity').AsInteger :=
+            cMaximumLoosePartQuantity - AQuantity;
           Query.ParamByName('UserID').AsInteger := AUserID;
           Query.ExecSQL;
-          if Query.RowsAffected <> 1 then
-            raise ECollectionItemNotFound.Create(
-              'The requested part list was not found.');
-          Query.SQL.Text :=
-            'SELECT ID, BSPartListID, Part_num, color_id, quantity ' +
-            'FROM BSLooseParts WHERE ID = last_insert_rowid()';
-          Query.Open;
+          if Query.RowsAffected = 1 then begin
+            Query.SQL.Text :=
+              'SELECT ID, BSPartListID, Part_num, color_id, quantity ' +
+              'FROM BSLooseParts WHERE BSPartListID = :PartListID ' +
+              'AND Part_num = :PartNumber AND color_id = :ColorID';
+            Query.ParamByName('PartListID').AsInteger := APartListID;
+            Query.ParamByName('PartNumber').AsString := APartNumber.Trim;
+            Query.ParamByName('ColorID').AsInteger := AColorID;
+            Query.Open;
+          end else begin
+            Query.Close;
+            Query.SQL.Text :=
+              'SELECT lp.ID, lp.BSPartListID, lp.Part_num, lp.color_id, ' +
+              'lp.quantity FROM BSLooseParts lp ' +
+              'INNER JOIN BSPartLists pl ON pl.ID = lp.BSPartListID ' +
+              'INNER JOIN BSCollections c ON c.ID = pl.CollectionID ' +
+              'WHERE lp.BSPartListID = :PartListID ' +
+              'AND lp.Part_num = :PartNumber AND lp.color_id = :ColorID ' +
+              'AND c.UserID = :UserID ORDER BY lp.ID';
+            Query.ParamByName('PartListID').AsInteger := APartListID;
+            Query.ParamByName('PartNumber').AsString := APartNumber.Trim;
+            Query.ParamByName('ColorID').AsInteger := AColorID;
+            Query.ParamByName('UserID').AsInteger := AUserID;
+            Query.Open;
+            if not Query.Eof then begin
+              var ExistingPart := LoosePartFromQuery(Query);
+              if ExistingPart.Quantity > cMaximumLoosePartQuantity - AQuantity then
+                raise EArgumentOutOfRangeException.CreateFmt(
+                  'Part quantity cannot exceed %d.', [cMaximumLoosePartQuantity]);
+              raise Exception.Create(
+                'The saved loose part could not be incremented.');
+            end;
+            Query.Close;
+            Query.SQL.Text :=
+              'INSERT INTO BSLooseParts ' +
+              '(BSPartListID, Part_num, color_id, quantity) ' +
+              'SELECT :InsertPartListID, :PartNumber, :ColorID, :Quantity ' +
+              'WHERE EXISTS (SELECT 1 FROM BSPartLists pl ' +
+              'INNER JOIN BSCollections c ON c.ID = pl.CollectionID ' +
+              'WHERE pl.ID = :OwnerPartListID AND c.UserID = :UserID)';
+            Query.ParamByName('InsertPartListID').AsInteger := APartListID;
+            Query.ParamByName('PartNumber').AsString := APartNumber.Trim;
+            Query.ParamByName('ColorID').AsInteger := AColorID;
+            Query.ParamByName('Quantity').AsInteger := AQuantity;
+            Query.ParamByName('OwnerPartListID').AsInteger := APartListID;
+            Query.ParamByName('UserID').AsInteger := AUserID;
+            Query.ExecSQL;
+            if Query.RowsAffected <> 1 then
+              raise ECollectionItemNotFound.Create(
+                'The requested part list was not found.');
+            Query.SQL.Text :=
+              'SELECT ID, BSPartListID, Part_num, color_id, quantity ' +
+              'FROM BSLooseParts WHERE ID = last_insert_rowid()';
+            Query.Open;
+          end;
+          if Query.Eof then
+            raise Exception.Create('The saved loose part could not be read.');
+          Result := LoosePartFromQuery(Query);
+          Connection.Commit;
+        except
+          Connection.Rollback;
+          raise;
         end;
-        if Query.Eof then
-          raise Exception.Create('The saved loose part could not be read.');
-        Result := LoosePartFromQuery(Query);
-        Connection.Commit;
-      except
-        Connection.Rollback;
-        raise;
+      finally
+        GLoosePartWriteLock.Release;
       end;
     finally
       Query.Free;
@@ -1367,5 +1402,11 @@ begin
     Connection.Free;
   end;
 end;
+
+initialization
+  GLoosePartWriteLock := TCriticalSection.Create;
+
+finalization
+  GLoosePartWriteLock.Free;
 
 end.
