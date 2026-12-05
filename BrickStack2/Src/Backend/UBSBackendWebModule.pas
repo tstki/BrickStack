@@ -21,6 +21,7 @@ uses
   System.JSON,
   System.SysUtils,
   System.StrUtils,
+  System.Generics.Collections,
   UBrickStack2Server,
   UBSDemoData,
   UBSAdminBootstrap,
@@ -41,6 +42,15 @@ type
 function JsonString(const AValue: string): TJSONValue;
 begin
   Result := TJSONString.Create(AValue);
+end;
+
+function XmlEscape(const AValue: string): string;
+begin
+  Result := StringReplace(AValue, '&', '&amp;', [rfReplaceAll]);
+  Result := StringReplace(Result, '<', '&lt;', [rfReplaceAll]);
+  Result := StringReplace(Result, '>', '&gt;', [rfReplaceAll]);
+  Result := StringReplace(Result, '"', '&quot;', [rfReplaceAll]);
+  Result := StringReplace(Result, '''', '&apos;', [rfReplaceAll]);
 end;
 
 procedure AddSetJson(AObject: TJSONObject; const ASet: TCatalogSet);
@@ -1389,10 +1399,84 @@ begin
   end;
 end;
 
+function HandlePublicShareRequest(Request: TWebRequest;
+  Response: TWebResponse): Boolean;
+const
+  cSharePathPrefix = '/api/share/';
+begin
+  Result := StartsText(cSharePathPrefix, Request.PathInfo);
+  if not Result then
+    Exit;
+  Response.SetCustomHeader('Cache-Control', 'no-store');
+  if not SameText(Request.Method, 'GET') then begin
+    SendJsonError(Response, 405, 'method_not_allowed');
+    Exit;
+  end;
+  if Request.Query <> '' then begin
+    SendJsonError(Response, 400, 'invalid_request');
+    Exit;
+  end;
+  var CollectionID: Integer;
+  if not TryParsePathID(Request.PathInfo, cSharePathPrefix, '',
+    CollectionID) then begin
+    SendJsonError(Response, 404, 'not_found');
+    Exit;
+  end;
+  var Repository := TUserCollectionRepository.Create(
+    BrickStackDatabaseFileName);
+  try
+    var Collection: TUserCollection;
+    if not Repository.TryGetPublic(CollectionID, Collection) then begin
+      SendJsonError(Response, 404, 'not_found');
+      Exit;
+    end;
+    var Root := TJSONObject.Create;
+    try
+      Root.AddPair('id', TJSONNumber.Create(Collection.ID));
+      Root.AddPair('name', JsonString(Collection.Name));
+      Root.AddPair('isPublic', TJSONBool.Create(True));
+      var SetListsArray := TJSONArray.Create;
+      for var SetList in Repository.ListSetListsPublic(CollectionID) do begin
+        var SetListObject := TJSONObject.Create;
+        AddSetListJson(SetListObject, SetList);
+        var SetsArray := TJSONArray.Create;
+        for var CollectionSet in Repository.ListSetsPublic(SetList.ID) do begin
+          var SetObject := TJSONObject.Create;
+          AddCollectionSetJson(SetObject, CollectionSet);
+          SetsArray.AddElement(SetObject);
+        end;
+        SetListObject.AddPair('sets', SetsArray);
+        SetListsArray.AddElement(SetListObject);
+      end;
+      Root.AddPair('setLists', SetListsArray);
+      var PartListsArray := TJSONArray.Create;
+      for var PartList in Repository.ListPartListsPublic(CollectionID) do begin
+        var PartListObject := TJSONObject.Create;
+        AddPartListJson(PartListObject, PartList);
+        var PartsArray := TJSONArray.Create;
+        for var LoosePart in Repository.ListLoosePartsPublic(PartList.ID) do begin
+          var PartObject := TJSONObject.Create;
+          AddLoosePartJson(PartObject, LoosePart);
+          PartsArray.AddElement(PartObject);
+        end;
+        PartListObject.AddPair('parts', PartsArray);
+        PartListsArray.AddElement(PartListObject);
+      end;
+      Root.AddPair('partLists', PartListsArray);
+      SendCatalogJson(Response, Root.ToJSON);
+    finally
+      Root.Free;
+    end;
+  finally
+    Repository.Free;
+  end;
+end;
+
 function HandleCollectionRequest(Request: TWebRequest; Response: TWebResponse): Boolean;
 const
   cCollectionsPath = '/api/collections';
   cCollectionPathPrefix = '/api/collections/';
+  cBrickLinkExportSuffix = '/bricklink.xml';
   cCookieName = 'BSSESSION';
   cMaximumBodyLength = 4096;
 begin
@@ -1407,7 +1491,8 @@ begin
   end;
   if not SameText(Request.Method, 'GET') and
     not SameText(Request.Method, 'POST') and
-    not SameText(Request.Method, 'PUT') then begin
+    not SameText(Request.Method, 'PUT') and
+    not SameText(Request.Method, 'DELETE') then begin
     SendJsonError(Response, 405, 'method_not_allowed');
     Exit;
   end;
@@ -1417,6 +1502,12 @@ begin
     Exit;
   end;
   if SameText(Request.Method, 'PUT') and
+    (not StartsText(cCollectionPathPrefix, Request.PathInfo) or
+      SameText(Request.PathInfo, cCollectionsPath)) then begin
+    SendJsonError(Response, 405, 'method_not_allowed');
+    Exit;
+  end;
+  if SameText(Request.Method, 'DELETE') and
     (not StartsText(cCollectionPathPrefix, Request.PathInfo) or
       SameText(Request.PathInfo, cCollectionsPath)) then begin
     SendJsonError(Response, 405, 'method_not_allowed');
@@ -1437,7 +1528,79 @@ begin
     SendJsonError(Response, 403, 'forbidden');
     Exit;
   end;
-  if (SameText(Request.Method, 'POST') or SameText(Request.Method, 'PUT')) and
+  if SameText(Request.Method, 'GET') and
+    EndsText(cBrickLinkExportSuffix, Request.PathInfo) then begin
+    var CollectionIDText := Copy(Request.PathInfo,
+      Length(cCollectionPathPrefix) + 1,
+      Length(Request.PathInfo) - Length(cCollectionPathPrefix) -
+      Length(cBrickLinkExportSuffix));
+    var CollectionID: Integer;
+    if (CollectionIDText = '') or not TryStrToInt(CollectionIDText,
+      CollectionID) or (CollectionID <= 0) then begin
+      SendJsonError(Response, 404, 'not_found');
+      Exit;
+    end;
+    if Request.Query <> '' then begin
+      SendJsonError(Response, 400, 'invalid_request');
+      Exit;
+    end;
+    var Repository := TUserCollectionRepository.Create(
+      BrickStackDatabaseFileName);
+    try
+      var Collection: TUserCollection;
+      if not Repository.TryGetForUser(User.ID, CollectionID, Collection) then begin
+        SendJsonError(Response, 404, 'not_found');
+        Exit;
+      end;
+      var Xml := '<INVENTORY>';
+      for var SetList in Repository.ListSetListsForUser(User.ID,
+        CollectionID) do begin
+        var SetCounts := TDictionary<string, Integer>.Create;
+        try
+          for var CollectionSet in Repository.ListSetsForUser(User.ID,
+            SetList.ID) do begin
+            var SetNumber := CollectionSet.SetNumber.Trim;
+            if SetCounts.ContainsKey(SetNumber) then
+              SetCounts.AddOrSetValue(SetNumber,
+                SetCounts.Items[SetNumber] + 1)
+            else
+              SetCounts.Add(SetNumber, 1);
+          end;
+          for var SetNumber in SetCounts.Keys do begin
+            Xml := Xml + '<ITEM><ITEMTYPE>S</ITEMTYPE><ITEMID>' +
+              XmlEscape(SetNumber) + '</ITEMID><COLOR>0</COLOR><QTY>' +
+              IntToStr(SetCounts.Items[SetNumber]) +
+              '</QTY><CONDITION>N</CONDITION></ITEM>';
+          end;
+        finally
+          SetCounts.Free;
+        end;
+      end;
+      for var PartList in Repository.ListPartListsForUser(User.ID,
+        CollectionID) do begin
+        for var LoosePart in Repository.ListLoosePartsForUser(User.ID,
+          PartList.ID) do begin
+          Xml := Xml + '<ITEM><ITEMTYPE>P</ITEMTYPE><ITEMID>' +
+            XmlEscape(LoosePart.PartNumber) + '</ITEMID><COLOR>' +
+            IntToStr(LoosePart.ColorID) + '</COLOR><QTY>' +
+            IntToStr(LoosePart.Quantity) +
+            '</QTY><CONDITION>U</CONDITION></ITEM>';
+        end;
+      end;
+      Xml := Xml + '</INVENTORY>';
+      Response.SetCustomHeader('Cache-Control', 'no-store');
+      Response.SetCustomHeader('Content-Disposition',
+        'attachment; filename="brickstack-' + IntToStr(CollectionID) +
+        '-bricklink.xml"');
+      Response.ContentType := 'application/xml; charset=utf-8';
+      Response.Content := Xml;
+      Exit;
+    finally
+      Repository.Free;
+    end;
+  end;
+  if (SameText(Request.Method, 'POST') or SameText(Request.Method, 'PUT') or
+    SameText(Request.Method, 'DELETE')) and
     (Request.GetFieldByName('X-BrickStack-Request') <> '1') then begin
     SendJsonError(Response, 403, 'csrf_check_failed');
     Exit;
@@ -1447,6 +1610,23 @@ begin
   var Repository := TUserCollectionRepository.Create(
     BrickStackDatabaseFileName);
   try
+    if SameText(Request.Method, 'DELETE') then begin
+      var CollectionIDText := Copy(Request.PathInfo,
+        Length(cCollectionPathPrefix) + 1, MaxInt);
+      var CollectionID: Integer;
+      if not TryStrToInt(CollectionIDText, CollectionID) or
+        (CollectionID < 1) then begin
+        SendJsonError(Response, 404, 'not_found');
+        Exit;
+      end;
+      if not Repository.DeleteForUser(User.ID, CollectionID) then begin
+        SendJsonError(Response, 404, 'not_found');
+        Exit;
+      end;
+      SendCatalogJson(Response, '{"deleted":true}');
+      Exit;
+    end;
+
     if SameText(Request.Method, 'GET') then begin
       if SameText(Request.PathInfo, cCollectionsPath) then begin
         var Collections := Repository.ListForUser(User.ID);
@@ -1514,6 +1694,40 @@ begin
       end;
       var Body := TJSONObject(Parsed);
       if SameText(Request.Method, 'PUT') then begin
+        var PublicValue := Body.GetValue('isPublic');
+        if PublicValue is TJSONBool then begin
+          if Body.Count <> 1 then begin
+            SendJsonError(Response, 400, 'invalid_request');
+            Exit;
+          end;
+          var CollectionIDText := Copy(Request.PathInfo,
+            Length(cCollectionPathPrefix) + 1, MaxInt);
+          var CollectionID: Integer;
+          if not TryStrToInt(CollectionIDText, CollectionID) or
+            (CollectionID < 1) then begin
+            SendJsonError(Response, 404, 'not_found');
+            Exit;
+          end;
+          var PublicCollection: TUserCollection;
+          if not Repository.SetPublicForUser(User.ID, CollectionID,
+            TJSONBool(PublicValue).AsBoolean, PublicCollection) then begin
+            SendJsonError(Response, 404, 'not_found');
+            Exit;
+          end;
+          var CollectionObject := TJSONObject.Create;
+          try
+            CollectionObject.AddPair('id',
+              TJSONNumber.Create(PublicCollection.ID));
+            CollectionObject.AddPair('name',
+              JsonString(PublicCollection.Name));
+            CollectionObject.AddPair('isPublic',
+              TJSONBool.Create(PublicCollection.IsPublic));
+            SendCatalogJson(Response, CollectionObject.ToJSON);
+          finally
+            CollectionObject.Free;
+          end;
+          Exit;
+        end;
         if Body.Count <> 1 then begin
           SendJsonError(Response, 400, 'invalid_request');
           Exit;
@@ -1751,6 +1965,14 @@ begin
   var CollectionPartRoute := ParseCollectionPartRoute(Request.PathInfo,
     CollectionPartID);
   var HasValidCollectionPartID := CollectionPartID > 0;
+  var CollectionDeleteID: Integer := 0;
+  var IsCollectionDeleteRoute := StartsText('/api/collections/', Request.PathInfo);
+  if IsCollectionDeleteRoute then begin
+    var CollectionDeleteIDText := Copy(Request.PathInfo,
+      Length('/api/collections/') + 1, MaxInt);
+    IsCollectionDeleteRoute := TryStrToInt(CollectionDeleteIDText,
+      CollectionDeleteID) and (CollectionDeleteID > 0);
+  end;
   var IsAllowedPost := SameText(Request.Method, 'POST') and
     (SameText(Request.PathInfo, '/api/auth/bootstrap/password') or
      SameText(Request.PathInfo, '/api/auth/login') or
@@ -1774,8 +1996,9 @@ begin
       (CollectionPartRoute in [cprPartList, cprLoosePart]) and
       HasValidCollectionPartID);
   var IsAllowedDelete := SameText(Request.Method, 'DELETE') and
-    (CollectionItemsRoute in [cirSetList, cirCollectionSet]) and
-    HasValidCollectionItemsID or
+    (IsCollectionDeleteRoute or
+     (CollectionItemsRoute in [cirSetList, cirCollectionSet]) and
+     HasValidCollectionItemsID) or
     (SameText(Request.Method, 'DELETE') and
       (CollectionPartRoute in [cprPartList, cprLoosePart]) and
       HasValidCollectionPartID);
@@ -1804,6 +2027,12 @@ begin
   end;
 
   try
+    if HandlePublicShareRequest(Request, Response) then begin
+      LogServerMessage('BrickStack2 backend',
+        Request.Method + ' ' + Request.PathInfo + ' -> ' +
+        IntToStr(Response.StatusCode));
+      Exit;
+    end;
     if HandleBootstrapRequest(Request, Response) then begin
       LogServerMessage('BrickStack2 backend',
         Request.Method + ' ' + Request.PathInfo + ' -> ' +

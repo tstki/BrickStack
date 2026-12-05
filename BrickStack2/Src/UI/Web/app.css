@@ -107,6 +107,7 @@ body {
 }
 
 .main-content { max-width: 1330px; margin-left: 224px; padding: 30px 48px 24px; }
+.share-page .main-content { max-width: 900px; margin: 0 auto; padding: 48px 24px; }
 .app-page[hidden], .catalog-panel[hidden] { display: none; }
 
 .topbar, .section-heading, .panel-heading {
@@ -169,6 +170,9 @@ h1 { margin-bottom: 0; font-size: 25px; letter-spacing: -.6px; }
 .managed-account-identity { display: grid; min-width: 0; gap: 3px; }
 .managed-account-identity strong { overflow: hidden; color: #303c62; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .managed-account-identity span, .managed-account-role { color: #929bb0; font-size: 11px; }
+.collection-sharing-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.collection-sharing-controls a { color: var(--blue); font-size: 11px; text-decoration: none; }
+.collection-sharing-controls button { padding: 6px 9px; font-size: 11px; }
 
 .welcome {
   position: relative;

@@ -57,6 +57,13 @@ Converting an existing BS1 database is planned as a separate migration step.
 For now the catalogue bootstrap needs Internet access on the first backend
 startup.
 
+The planned recovery set pairs a consistent `BrickStack.db` snapshot with the
+exact `rb.db` used by that installation. Record each file's SHA-256 and schema
+or catalog release metadata; identical catalog snapshots may be deduplicated.
+Restore and integrity-check the pair together rather than silently substituting
+a newer catalog. Automated backup and restore workflows are not implemented
+yet, so this describes the recovery policy, not an available backup command.
+
 The Delphi group project is in the BrickStack2 root and includes all three
 projects. Open `BrickStack2.groupproj` in the Delphi IDE to build them together,
 or open an individual Delphi 13 Win64 project in Debug configuration:
@@ -118,8 +125,14 @@ Source organization:
   `PUT /api/collections/{id}` using a JSON `name` field. Ownership is always
   derived from the session; supplied owner IDs and other rename fields are
   rejected, and another user's collection is indistinguishable from a missing
-  collection. Even Global Admin collection routes are owner-scoped. Collection
-  deletion and public sharing are not implemented yet.
+  collection. Owners can delete a collection with `DELETE
+  /api/collections/{id}`; deletion cascades to set lists, set entries, part
+  lists, and loose parts. Even Global Admin collection routes are owner-scoped.
+  Owners publish or revoke a collection with `PUT
+  /api/collections/{id}` using `{"isPublic":true}` or `{"isPublic":false}`.
+  Public `GET /api/share/{id}` and `/share/{id}` routes expose only an
+  explicitly published collection and are read-only; private or revoked
+  collection IDs return not-found.
 - Collection owners can list and create set lists with `GET` and `POST` at
   `/api/collections/{collectionId}/set-lists`, read/update/delete a list with
   `GET`, `PUT`, and `DELETE` at `/api/set-lists/{setListId}`, and list or add
@@ -140,8 +153,7 @@ Source organization:
   while updating sets the exact quantity. Quantities are limited to
   1–1,000,000. Ownership is derived through the authenticated session for
   every operation and foreign IDs return not-found. Deleting a part list
-  cascades to its loose-part entries. Collection deletion and public sharing
-  remain unimplemented.
+  cascades to its loose-part entries.
 - A signed-in Global Admin can provision ordinary User accounts from the
   profile dialog. The server generates a 256-bit temporary password, returns it
   only in the creation response, stores only its salted password hash, and

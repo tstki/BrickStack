@@ -90,6 +90,7 @@ async function loadAuthStatus() {
   const inviteForm = document.getElementById('invite-password-form');
   const logoutButton = document.getElementById('logout-button');
   const heading = document.getElementById('profile-heading');
+  const collectionSharing = document.getElementById('collection-sharing');
   const accountAdmin = document.getElementById('account-admin');
   const totpEnrollment = document.getElementById('totp-enrollment');
   const totpEnrollmentCopy = document.getElementById('totp-enrollment-copy');
@@ -118,6 +119,7 @@ async function loadAuthStatus() {
     inviteToggle.hidden = authenticated;
     inviteForm.hidden = true;
     logoutButton.hidden = !authenticated;
+    collectionSharing.hidden = !authenticated;
     heading.textContent = authenticated ? 'Your account' : 'Sign in';
     const needsTotpSetup = authenticated && user.totpEnabled !== true;
     const isGlobalAdmin = authenticated && user.role === 0;
@@ -137,10 +139,74 @@ async function loadAuthStatus() {
       recoveryAcknowledge.hidden = true;
     }
     if (canManageAccounts) await loadManagedAccounts();
+    if (authenticated) await loadOwnedCollections();
   } catch (error) {
     const status = document.getElementById('login-status');
     status.className = 'error-message bootstrap-status';
     status.textContent = `Could not check sign-in status: ${error.message}`;
+  }
+}
+
+async function loadOwnedCollections() {
+  const list = document.getElementById('owned-collection-list');
+  const status = document.getElementById('collection-sharing-status');
+  try {
+    const result = await fetchJson('/api/collections');
+    const items = result.collections.map((collection) => {
+      const item = document.createElement('div');
+      item.className = 'managed-account';
+      const identity = document.createElement('span');
+      identity.className = 'managed-account-identity';
+      const name = document.createElement('strong');
+      name.textContent = collection.name;
+      const state = document.createElement('span');
+      state.textContent = collection.isPublic ? 'Public' : 'Private';
+      identity.append(name, state);
+      const controls = document.createElement('div');
+      controls.className = 'collection-sharing-controls';
+      const sharingButton = document.createElement('button');
+      sharingButton.type = 'button';
+      sharingButton.textContent = collection.isPublic ? 'Revoke' : 'Publish';
+      sharingButton.addEventListener('click', async () => {
+        sharingButton.disabled = true;
+        try {
+          await fetchJson(`/api/collections/${collection.id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', 'X-BrickStack-Request': '1' },
+            body: JSON.stringify({ isPublic: !collection.isPublic })
+          });
+          await loadOwnedCollections();
+        } catch (error) {
+          status.className = 'error-message bootstrap-status';
+          status.textContent = `Could not update sharing: ${error.message}`;
+          sharingButton.disabled = false;
+        }
+      });
+      controls.append(sharingButton);
+      const exportLink = document.createElement('a');
+      exportLink.href = `/api/collections/${collection.id}/bricklink.xml`;
+      exportLink.textContent = 'Export BrickLink XML';
+      exportLink.download = `brickstack-${collection.id}-bricklink.xml`;
+      controls.append(exportLink);
+      if (collection.isPublic) {
+        const shareLink = document.createElement('a');
+        shareLink.href = `/share/${collection.id}`;
+        shareLink.textContent = 'Open share page';
+        shareLink.target = '_blank';
+        shareLink.rel = 'noopener';
+        controls.append(shareLink);
+      }
+      item.append(identity, controls);
+      return item;
+    });
+    list.replaceChildren(...items);
+    status.className = 'loading-message bootstrap-status';
+    status.textContent = result.collections.length === 0
+      ? 'You do not have any collections yet.'
+      : `${result.collections.length} collection${result.collections.length === 1 ? '' : 's'}`;
+  } catch (error) {
+    status.className = 'error-message bootstrap-status';
+    status.textContent = `Could not load your collections: ${error.message}`;
   }
 }
 
@@ -771,8 +837,73 @@ window.addEventListener('hashchange', () => {
   showPage(location.hash.slice(1));
 });
 
-loadCatalogSummary();
-loadCatalogLookups();
-loadBootstrapStatus();
-loadAuthStatus();
-showPage(location.hash.slice(1) || 'overview');
+async function loadSharedCollection() {
+  const match = /^\/share\/([1-9][0-9]*)$/.exec(location.pathname);
+  if (!match) return false;
+  document.body.classList.add('share-page');
+  document.querySelector('.rail').hidden = true;
+  document.querySelector('.topbar').hidden = true;
+  const main = document.querySelector('.main-content');
+  main.innerHTML = '<section class="app-page"><p class="eyebrow">PUBLIC COLLECTION</p>' +
+    '<div id="shared-status" class="loading-message" role="status">Loading shared collection...</div>' +
+    '<div id="shared-content"></div></section>';
+  try {
+    const collection = await fetchJson(`/api/share/${match[1]}`);
+    const content = document.getElementById('shared-content');
+    const heading = document.createElement('h1');
+    heading.textContent = collection.name;
+    content.append(heading);
+    const setHeading = document.createElement('h2');
+    setHeading.textContent = 'Set lists';
+    content.append(setHeading);
+    if (collection.setLists.length === 0) {
+      const empty = document.createElement('p');
+      empty.textContent = 'No set lists.';
+      content.append(empty);
+    } else {
+      collection.setLists.forEach((setList) => {
+        const section = document.createElement('section');
+        const title = document.createElement('h3');
+        title.textContent = setList.name;
+        section.append(title);
+        setList.sets.forEach((set) => {
+          const item = document.createElement('p');
+          item.textContent = set.setNumber;
+          section.append(item);
+        });
+        content.append(section);
+      });
+    }
+    const partHeading = document.createElement('h2');
+    partHeading.textContent = 'Part lists';
+    content.append(partHeading);
+    collection.partLists.forEach((partList) => {
+      const section = document.createElement('section');
+      const title = document.createElement('h3');
+      title.textContent = partList.name;
+      section.append(title);
+      partList.parts.forEach((part) => {
+        const item = document.createElement('p');
+        item.textContent = `${part.partNumber} · Color ${part.colorId} · ${part.quantity}`;
+        section.append(item);
+      });
+      content.append(section);
+    });
+    document.getElementById('shared-status').textContent =
+      'Read-only shared collection';
+  } catch (error) {
+    const status = document.getElementById('shared-status');
+    status.className = 'error-message';
+    status.textContent = error.message;
+  }
+  return true;
+}
+
+loadSharedCollection().then((isSharePage) => {
+  if (isSharePage) return;
+  loadCatalogSummary();
+  loadCatalogLookups();
+  loadBootstrapStatus();
+  loadAuthStatus();
+  showPage(location.hash.slice(1) || 'overview');
+});

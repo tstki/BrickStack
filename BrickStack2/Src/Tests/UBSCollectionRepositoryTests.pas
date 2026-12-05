@@ -14,6 +14,8 @@ type
     procedure RejectsInvalidAndDuplicateCollectionNames;
     procedure RenamesOnlyTheOwnersCollection;
     procedure RejectsRenameToAnExistingCollectionName;
+    procedure DeletesOnlyTheOwnersCollectionAndCascades;
+    procedure PublishesAndRevokesOnlyTheOwnersCollection;
     procedure ListsSetListsOnlyInsideTheOwnersCollection;
     procedure CreatesAndUpdatesOnlyOwnerSetLists;
     procedure AddsUpdatesAndRemovesOnlyOwnerSets;
@@ -242,6 +244,104 @@ begin
       Check(not Repository.RenameForUser(OwnerID, FirstCollection.ID + 100,
         'Missing', RenamedCollection),
         'A nonexistent collection must not be renamed');
+    finally
+      Repository.Free;
+    end;
+  finally
+    TDirectory.Delete(TestDirectory, True);
+  end;
+end;
+
+procedure TUserCollectionRepositoryTests.PublishesAndRevokesOnlyTheOwnersCollection;
+begin
+  var TestDirectory := NewTestDirectory;
+  var DatabaseFile := TPath.Combine(TestDirectory, 'BrickStack.db');
+  try
+    InitializeBrickStackDatabase(DatabaseFile);
+    var OwnerID: Integer;
+    var OtherID: Integer;
+    CreateTestUsers(DatabaseFile, OwnerID, OtherID);
+    var Repository := TUserCollectionRepository.Create(DatabaseFile);
+    try
+      var Collection := Repository.CreateForUser(OwnerID, 'Shared collection');
+      var PublishedCollection: TUserCollection;
+      Check(not Repository.SetPublicForUser(OtherID, Collection.ID, True,
+        PublishedCollection),
+        'Another user must not publish an owned collection');
+      var FoundCollection: TUserCollection;
+      Check(Repository.TryGetForUser(OwnerID, Collection.ID, FoundCollection));
+      Check(not FoundCollection.IsPublic,
+        'Cross-owner publishing must leave the collection private');
+      Check(not Repository.TryGetPublic(Collection.ID, FoundCollection),
+        'An unpublished collection must not be readable through share routes');
+      Check(Repository.SetPublicForUser(OwnerID, Collection.ID, True,
+        PublishedCollection),
+        'The owner should be able to publish their collection');
+      Check(PublishedCollection.IsPublic);
+      Check(Repository.TryGetPublic(Collection.ID, FoundCollection),
+        'A published collection must be readable through share routes');
+      CheckEquals(PublishedCollection.Name, FoundCollection.Name);
+      Check(Repository.SetPublicForUser(OwnerID, Collection.ID, False,
+        PublishedCollection),
+        'The owner should be able to revoke a published collection');
+      Check(not PublishedCollection.IsPublic);
+      Check(not Repository.TryGetPublic(Collection.ID, FoundCollection),
+        'A revoked collection must stop being readable through share routes');
+    finally
+      Repository.Free;
+    end;
+  finally
+    TDirectory.Delete(TestDirectory, True);
+  end;
+end;
+
+procedure TUserCollectionRepositoryTests.DeletesOnlyTheOwnersCollectionAndCascades;
+begin
+  var TestDirectory := NewTestDirectory;
+  var DatabaseFile := TPath.Combine(TestDirectory, 'BrickStack.db');
+  try
+    InitializeBrickStackDatabase(DatabaseFile);
+    var OwnerID: Integer;
+    var OtherID: Integer;
+    CreateTestUsers(DatabaseFile, OwnerID, OtherID);
+    var Repository := TUserCollectionRepository.Create(DatabaseFile);
+    try
+      var Collection := Repository.CreateForUser(OwnerID,
+        'Collection to delete');
+      var SetList := Repository.CreateSetListForUser(OwnerID, Collection.ID,
+        'Cascade set list', '', False);
+      var CollectionSet := Repository.CreateSetForUser(OwnerID, SetList.ID,
+        '4200-1', False, False, '');
+      var PartList := Repository.CreatePartListForUser(OwnerID,
+        Collection.ID, 'Cascade part list');
+      var LoosePart := Repository.AddLoosePartForUser(OwnerID, PartList.ID,
+        '3001', 4, 2);
+
+      Check(not Repository.DeleteForUser(OtherID, Collection.ID),
+        'Another user must not delete an owned collection');
+      var FoundCollectionAfterCrossOwnerDelete: TUserCollection;
+      Check(Repository.TryGetForUser(OwnerID, Collection.ID,
+        FoundCollectionAfterCrossOwnerDelete),
+        'Cross-owner deletion must leave the collection intact');
+      Check(Repository.DeleteForUser(OwnerID, Collection.ID),
+        'The owner should be able to delete their collection');
+      var FoundCollection: TUserCollection;
+      Check(not Repository.TryGetForUser(OwnerID, Collection.ID,
+        FoundCollection),
+        'Deleting a collection must remove the collection itself');
+      var FoundSet: TCollectionSet;
+      Check(not Repository.TryGetSetForUser(OwnerID, CollectionSet.ID, FoundSet),
+        'Deleting a collection must remove its set entries');
+      var FoundPart: TLoosePart;
+      Check(not Repository.TryGetLoosePartForUser(OwnerID, LoosePart.ID,
+        FoundPart),
+        'Deleting a collection must remove its loose parts');
+      CheckEquals(0, Length(Repository.ListSetListsForUser(OwnerID,
+        Collection.ID)),
+        'Deleting a collection must remove its set lists');
+      CheckEquals(0, Length(Repository.ListPartListsForUser(OwnerID,
+        Collection.ID)),
+        'Deleting a collection must remove its part lists');
     finally
       Repository.Free;
     end;
@@ -479,6 +579,21 @@ begin
       CheckEquals(OwnerPartList.ID, FoundPart.PartListID);
       CheckEquals('3001', FoundPart.PartNumber);
       CheckEquals(4, FoundPart.ColorID);
+
+      var OverflowRejected := False;
+      try
+        Repository.AddLoosePartForUser(OwnerID, OwnerPartList.ID,
+          '3001', 4, 1000000);
+      except
+        on E: EArgumentOutOfRangeException do
+          OverflowRejected := True;
+      end;
+      Check(OverflowRejected,
+        'Adding a quantity beyond the maximum must fail');
+      Check(Repository.TryGetLoosePartForUser(OwnerID, LoosePart.ID,
+        FoundPart));
+      CheckEquals(7, FoundPart.Quantity,
+        'A failed quantity increment must roll back without changing data');
 
       var InvalidQuantityRejected := False;
       try

@@ -193,6 +193,18 @@
         <button id="logout-button" class="logout-button" type="button" hidden>
           Sign out / switch account
         </button>
+        <section id="collection-sharing" class="account-admin" hidden
+          aria-labelledby="collection-sharing-heading">
+          <p class="eyebrow">YOUR COLLECTIONS</p>
+          <h3 id="collection-sharing-heading">Collection sharing</h3>
+          <p class="account-admin-note">
+            Publishing makes a collection and its set and part lists visible
+            to anyone with the share page. You can revoke access at any time.
+          </p>
+          <p id="collection-sharing-status" class="bootstrap-status"
+            role="status"></p>
+          <div id="owned-collection-list" class="managed-account-list"></div>
+        </section>
         <section id="totp-enrollment" class="account-admin" hidden
           aria-labelledby="totp-enrollment-heading">
           <p class="eyebrow">TWO-FACTOR AUTHENTICATION</p>

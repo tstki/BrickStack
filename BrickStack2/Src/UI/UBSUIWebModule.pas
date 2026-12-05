@@ -24,6 +24,7 @@ uses
   System.IOUtils,
   System.SysUtils,
   System.StrUtils,
+  System.Net.HttpClient,
   IdException,
   IdHTTP;
 
@@ -68,6 +69,7 @@ function IsCollectionUserDataRoute(const APath: string): Boolean;
 begin
   Result := SameText(APath, '/api/collections') or
     IsNumericIDRoute(APath, '/api/collections/', '') or
+    IsNumericIDRoute(APath, '/api/collections/', '/bricklink.xml') or
     IsCollectionItemsRoute(APath) or IsCollectionPartRoute(APath);
 end;
 
@@ -96,7 +98,15 @@ begin
     SameText(APath, '/api/catalog/part-categories');
   if Result then
     Exit;
+  if StartsText('/api/share/', APath) then begin
+    Result := IsNumericIDRoute(APath, '/api/share/', '');
+    Exit;
+  end;
   if IsCollectionItemsRoute(APath) or IsCollectionPartRoute(APath) then begin
+    Result := True;
+    Exit;
+  end;
+  if IsNumericIDRoute(APath, '/api/collections/', '/bricklink.xml') then begin
     Result := True;
     Exit;
   end;
@@ -230,6 +240,43 @@ begin
   if Request.Query <> '' then
     BackendUrl := BackendUrl + '?' + Request.Query;
 
+  if EndsText('/bricklink.xml', Request.PathInfo) then begin
+    var HttpClient := THTTPClient.Create;
+    try
+      HttpClient.CustomHeaders['Cookie'] :=
+        Request.GetFieldByName('Cookie');
+      var HttpResponse := HttpClient.Get(BackendUrl);
+      Response.StatusCode := HttpResponse.StatusCode;
+      if HttpResponse.StatusCode = 200 then begin
+        Response.ContentType := 'application/xml; charset=utf-8';
+        Response.Content := HttpResponse.ContentAsString;
+        var ContentDisposition :=
+          HttpResponse.HeaderValue['Content-Disposition'];
+        if ContentDisposition <> '' then
+          Response.SetCustomHeader('Content-Disposition', ContentDisposition);
+      end else if HttpResponse.StatusCode = 401 then
+        Response.Content := '{"error":"authentication_required"}'
+      else if HttpResponse.StatusCode = 404 then
+        Response.Content := '{"error":"not_found"}'
+      else begin
+        Response.ContentType := 'application/json; charset=utf-8';
+        Response.Content := '{"error":"backend_error"}';
+      end;
+    except
+      on E: Exception do begin
+        LogServerMessage('BrickStack2 UI',
+          Request.Method + ' ' + Request.PathInfo +
+          ' <- export backend request failed (' + E.ClassName +
+          '): ' + E.Message + ' -> 502.');
+        Response.StatusCode := 502;
+        Response.ContentType := 'application/json; charset=utf-8';
+        Response.Content :=
+          '{"error":"backend_unavailable","message":"The BrickStack2 backend could not be reached."}';
+      end;
+    end;
+    Exit;
+  end;
+
   var Client := TIdHTTP.Create(nil);
   try
     Client.ConnectTimeout := 1000;
@@ -268,6 +315,16 @@ begin
         Response.Content := Client.Delete(BackendUrl)
       else
         Response.Content := Client.Get(BackendUrl);
+      if EndsText('/bricklink.xml', Request.PathInfo) then begin
+        Response.ContentType := 'application/xml; charset=utf-8';
+        if Assigned(Client.Response) and
+          Assigned(Client.Response.RawHeaders) then begin
+          var ContentDisposition :=
+            Client.Response.RawHeaders.Values['Content-Disposition'];
+          if ContentDisposition <> '' then
+            Response.SetCustomHeader('Content-Disposition', ContentDisposition);
+        end;
+      end;
       if IsAuthRoute then begin
         var SetCookie := Client.Response.RawHeaders.Values['Set-Cookie'];
         if SetCookie <> '' then
@@ -358,7 +415,8 @@ begin
      IsNumericIDRoute(Request.PathInfo, '/api/part-lists/', '') or
      IsNumericIDRoute(Request.PathInfo, '/api/loose-parts/', ''));
   var IsAllowedCollectionDelete := SameText(Request.Method, 'DELETE') and
-    (IsNumericIDRoute(Request.PathInfo, '/api/set-lists/', '') or
+    (IsNumericIDRoute(Request.PathInfo, '/api/collections/', '') or
+     IsNumericIDRoute(Request.PathInfo, '/api/set-lists/', '') or
      IsNumericIDRoute(Request.PathInfo, '/api/collection-sets/', '') or
      IsNumericIDRoute(Request.PathInfo, '/api/part-lists/', '') or
      IsNumericIDRoute(Request.PathInfo, '/api/loose-parts/', ''));
@@ -399,6 +457,18 @@ begin
     Exit;
   end;
 
+  if StartsText('/share/', Request.PathInfo) and
+    (SameText(Request.Method, 'GET')) then begin
+    if IsNumericIDRoute(Request.PathInfo, '/share/', '') then begin
+      SendAsset(Response, 'index.html', 'text/html; charset=utf-8');
+    end else begin
+      Response.StatusCode := 404;
+      Response.ContentType := 'application/json; charset=utf-8';
+      Response.Content := '{"error":"not_found"}';
+    end;
+    Exit;
+  end;
+
   if SameText(Request.PathInfo, '/health') then begin
     Response.ContentType := 'application/json; charset=utf-8';
     Response.Content := '{"status":"ok","service":"ui"}';
@@ -407,6 +477,17 @@ begin
   end;
 
   if SameText(Request.PathInfo, '/api/demo') then begin
+    SendBackendData(Request, Response);
+    Exit;
+  end;
+
+  if StartsText('/api/share/', Request.PathInfo) then begin
+    if not SameText(Request.Method, 'GET') then begin
+      Response.StatusCode := 405;
+      Response.ContentType := 'application/json; charset=utf-8';
+      Response.Content := '{"error":"method_not_allowed"}';
+      Exit;
+    end;
     SendBackendData(Request, Response);
     Exit;
   end;

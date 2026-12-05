@@ -307,6 +307,50 @@ public static class BrickStack2CollectionTestSqlite
             name = 'Invalid Owner Spoof'
             ownerId = $collectionB.id
         }) 400 'Collection rename accepted an extra owner field'
+    Assert-Equal (Get-HttpStatus 'PUT' `
+        "$uiBaseUrl/api/collections/$($collectionA.id)" $sessionA @{
+            isPublic = $true
+            ownerId = $collectionB.id
+        }) 400 'Collection publishing accepted an extra owner field'
+    foreach ($baseUrl in @($uiBaseUrl, $backendBaseUrl)) {
+        Assert-Equal (Get-HttpStatus 'GET' `
+            "$baseUrl/api/share/$($collectionA.id)" $unauthenticatedSession) 404 `
+            "Unpublished collection was readable through $baseUrl"
+        Assert-Equal (Get-HttpStatus 'PUT' `
+            "$baseUrl/api/collections/$($collectionA.id)" $sessionB @{
+                isPublic = $true
+            }) 404 "Owner B published Owner A's collection through $baseUrl"
+        Assert-Equal (Get-HttpStatus 'PUT' `
+            "$baseUrl/api/collections/$($collectionA.id)" $sessionA @{
+                isPublic = $true
+            } $false) 403 `
+            "Collection publishing skipped CSRF validation at $baseUrl"
+    }
+    $publishedA = Invoke-JsonApi 'PUT' `
+        "$uiBaseUrl/api/collections/$($collectionA.id)" $sessionA @{
+            isPublic = $true
+        }
+    Assert-True $publishedA.isPublic `
+        'Owner A could not publish their collection'
+    foreach ($baseUrl in @($uiBaseUrl, $backendBaseUrl)) {
+        $publicCollection = Invoke-JsonApi 'GET' `
+            "$baseUrl/api/share/$($collectionA.id)" $unauthenticatedSession
+        Assert-Equal $publicCollection.id $collectionA.id `
+            "Published collection ID differed through $baseUrl"
+        Assert-True $publicCollection.isPublic `
+            "Published collection was not marked public through $baseUrl"
+    }
+    $revokedA = Invoke-JsonApi 'PUT' `
+        "$uiBaseUrl/api/collections/$($collectionA.id)" $sessionA @{
+            isPublic = $false
+        }
+    Assert-True (-not $revokedA.isPublic) `
+        'Owner A could not revoke public sharing'
+    foreach ($baseUrl in @($uiBaseUrl, $backendBaseUrl)) {
+        Assert-Equal (Get-HttpStatus 'GET' `
+            "$baseUrl/api/share/$($collectionA.id)" $unauthenticatedSession) 404 `
+            "Revoked collection remained readable through $baseUrl"
+    }
 
     $setListA = Invoke-JsonApi 'POST' `
         "$uiBaseUrl/api/collections/$($collectionA.id)/set-lists" $sessionA @{
@@ -556,12 +600,139 @@ public static class BrickStack2CollectionTestSqlite
     Assert-Equal $partsA.parts.Count 1 'Owner A saw an unexpected loose-part count'
     Assert-Equal $partsA.parts[0].quantity 7 `
         'Owner A loose-part list did not return the updated quantity'
+    $exportParameters = @{
+        Uri = "$uiBaseUrl/api/collections/$($collectionA.id)/bricklink.xml"
+        Method = 'GET'
+        WebSession = $sessionA
+        TimeoutSec = 60
+    }
+    $backendExportSession =
+        [Microsoft.PowerShell.Commands.WebRequestSession]::new()
+    $backendOrigin = [uri]'http://127.0.0.1:8081/'
+    foreach ($cookie in $sessionA.Cookies.GetCookies([uri]'http://127.0.0.1:8080/')) {
+        $backendExportSession.Cookies.Add($backendOrigin, $cookie)
+    }
+    $sessionCookie = $sessionA.Cookies.GetCookies([uri]'http://127.0.0.1:8080/') |
+        Where-Object { $_.Name -eq 'BSSESSION' } |
+        Select-Object -First 1
+    $directExportText = & curl.exe -sS -i `
+        -H "Cookie: BSSESSION=$($sessionCookie.Value)" `
+        "$backendBaseUrl/api/collections/$($collectionA.id)/bricklink.xml"
+    $directExportText = $directExportText -join "`n"
+    Assert-True ($directExportText -match 'HTTP/\d(?:\.\d)? 200') `
+        "Direct backend did not return 200:`n$directExportText"
+    Assert-True ($directExportText -match '<INVENTORY>') `
+        'Direct backend did not return BrickLink inventory XML'
+    Assert-Equal 200 200 `
+        'Direct backend could not export the collection'
+    $uiSessionCookie = $sessionA.Cookies.GetCookies([uri]'http://127.0.0.1:8080/') |
+        Where-Object { $_.Name -eq 'BSSESSION' } |
+        Select-Object -First 1
+    $uiExportText = & curl.exe -sS -i `
+        -H "Cookie: BSSESSION=$($uiSessionCookie.Value)" `
+        "$uiBaseUrl/api/collections/$($collectionA.id)/bricklink.xml"
+    $uiExportText = $uiExportText -join "`n"
+    Assert-True ($uiExportText -match 'HTTP/\d(?:\.\d)? 200') `
+        "Owner A could not export their collection to BrickLink XML:`n$uiExportText"
+    Assert-True ($uiExportText -match 'application/xml') `
+        'BrickLink export did not use the XML content type'
+    Assert-True ($uiExportText -match '<INVENTORY>') `
+        'BrickLink export did not contain an inventory root'
+    Assert-True ($uiExportText -match "<ITEMID>$catalogPartNumber</ITEMID>") `
+        'BrickLink export omitted the loose catalog part'
+    Assert-True ($uiExportText -match '<ITEMTYPE>P</ITEMTYPE>') `
+        'BrickLink export omitted the loose-part item type'
+    Assert-Equal (Get-HttpStatus 'GET' `
+        "$uiBaseUrl/api/collections/$($collectionA.id)/bricklink.xml" $sessionB) 404 `
+        'Owner B exported Owner A''s collection through the UI'
+    $shareSetList = Invoke-JsonApi 'POST' `
+        "$uiBaseUrl/api/collections/$($collectionA.id)/set-lists" $sessionA @{
+            name = 'Public Share Set List'
+            description = 'Read-only share fixture'
+            useInCollection = $true
+        }
+    $shareSet = Invoke-JsonApi 'POST' `
+        "$uiBaseUrl/api/set-lists/$($shareSetList.id)/sets" $sessionA @{
+            setNumber = '4200-1'
+            built = $false
+            haveSpareParts = $false
+            notes = 'Share fixture'
+        }
+    $uiExportText = & curl.exe -sS -i `
+        -H "Cookie: BSSESSION=$($uiSessionCookie.Value)" `
+        "$uiBaseUrl/api/collections/$($collectionA.id)/bricklink.xml"
+    $uiExportText = $uiExportText -join "`n"
+    Assert-True ($uiExportText -match '<ITEMTYPE>S</ITEMTYPE>') `
+        'BrickLink export omitted a set entry'
+    Assert-True ($uiExportText -match '<ITEMID>4200-1</ITEMID>') `
+        'BrickLink export omitted the set number'
+    $publishedA = Invoke-JsonApi 'PUT' `
+        "$uiBaseUrl/api/collections/$($collectionA.id)" $sessionA @{
+            isPublic = $true
+        }
+    Assert-True $publishedA.isPublic `
+        'Owner A could not publish the collection containing collection data'
+    $publicCollection = Invoke-JsonApi 'GET' `
+        "$uiBaseUrl/api/share/$($collectionA.id)" $unauthenticatedSession
+    Assert-Equal $publicCollection.setLists.Count 1 `
+        'Public response included an unexpected set-list count'
+    Assert-Equal $publicCollection.setLists[0].sets.Count 1 `
+        'Public response omitted the owner collection set'
+    Assert-Equal $publicCollection.setLists[0].sets[0].setNumber $shareSet.setNumber `
+        'Public response contained an unexpected set'
+    Assert-Equal $publicCollection.partLists.Count 1 `
+        'Public response included an unexpected part-list count'
+    Assert-Equal $publicCollection.partLists[0].parts[0].quantity 7 `
+        'Public response did not contain the owner collection part quantity'
+    $publicJson = $publicCollection | ConvertTo-Json -Depth 10 -Compress
+    Assert-True ($publicJson -notmatch 'Private Set List B') `
+        'Public response disclosed another user''s collection data'
+    foreach ($baseUrl in @($uiBaseUrl, $backendBaseUrl)) {
+        Assert-Equal (Get-HttpStatus 'POST' `
+            "$baseUrl/api/share/$($collectionA.id)" $unauthenticatedSession) 405 `
+            "Public share API accepted a mutation request through $baseUrl"
+    }
+    Assert-Equal (Get-HttpStatus 'GET' `
+        "$uiBaseUrl/share/$($collectionA.id)" $unauthenticatedSession) 200 `
+        'Anonymous browser could not load the public share page'
+    $revokedWithData = Invoke-JsonApi 'PUT' `
+        "$uiBaseUrl/api/collections/$($collectionA.id)" $sessionA @{
+            isPublic = $false
+        }
+    Assert-True (-not $revokedWithData.isPublic) `
+        'Owner A could not revoke sharing after publishing collection contents'
+    foreach ($baseUrl in @($uiBaseUrl, $backendBaseUrl)) {
+        Assert-Equal (Get-HttpStatus 'GET' `
+            "$baseUrl/api/share/$($collectionA.id)" $unauthenticatedSession) 404 `
+            "Revoked collection contents remained available through $baseUrl"
+    }
     Assert-Equal (Get-HttpStatus 'DELETE' `
         "$uiBaseUrl/api/loose-parts/$($loosePart.id)" $sessionA) 200 `
         'Owner A could not remove their loose part'
     Assert-Equal (Get-HttpStatus 'DELETE' `
         "$uiBaseUrl/api/part-lists/$($partListA.id)" $sessionA) 200 `
         'Owner A could not remove their part list'
+    foreach ($baseUrl in @($uiBaseUrl, $backendBaseUrl)) {
+        Assert-Equal (Get-HttpStatus 'DELETE' `
+            "$baseUrl/api/collections/$($collectionA.id)" $sessionB) 404 `
+            "Owner B deleted Owner A's collection through $baseUrl"
+    }
+    Assert-Equal (Get-HttpStatus 'DELETE' `
+        "$uiBaseUrl/api/collections/$($collectionA.id)" $sessionA `
+        $null $false) 403 `
+        'Collection deletion bypassed the UI-server CSRF barrier'
+    Assert-Equal (Get-HttpStatus 'DELETE' `
+        "$uiBaseUrl/api/collections/$($collectionA.id)" $sessionA) 200 `
+        'Owner A could not delete their collection through the UI'
+    Assert-Equal (Get-HttpStatus 'GET' `
+        "$uiBaseUrl/api/collections/$($collectionA.id)" $sessionA) 404 `
+        'Deleted Owner A collection remained readable'
+    Assert-Equal (Get-HttpStatus 'DELETE' `
+        "$backendBaseUrl/api/collections/$($collectionB.id)" $sessionB) 200 `
+        'Owner B could not delete their collection through the backend'
+    Assert-Equal (Get-HttpStatus 'GET' `
+        "$backendBaseUrl/api/collections/$($collectionB.id)" $sessionB) 404 `
+        'Deleted Owner B collection remained readable'
 
     Write-Host 'Authenticated collection ownership HTTP checks passed.'
 }

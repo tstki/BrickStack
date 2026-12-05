@@ -64,6 +64,15 @@ type
     function CreateForUser(AUserID: Integer; const AName: string): TUserCollection;
     function RenameForUser(AUserID, ACollectionID: Integer;
       const AName: string; out ACollection: TUserCollection): Boolean;
+    function DeleteForUser(AUserID, ACollectionID: Integer): Boolean;
+    function SetPublicForUser(AUserID, ACollectionID: Integer;
+      AIsPublic: Boolean; out ACollection: TUserCollection): Boolean;
+    function TryGetPublic(ACollectionID: Integer;
+      out ACollection: TUserCollection): Boolean;
+    function ListSetListsPublic(ACollectionID: Integer): TUserSetLists;
+    function ListSetsPublic(ASetListID: Integer): TCollectionSets;
+    function ListPartListsPublic(ACollectionID: Integer): TUserPartLists;
+    function ListLoosePartsPublic(APartListID: Integer): TLooseParts;
     function ListSetListsForUser(AUserID, ACollectionID: Integer): TUserSetLists;
     function TryGetSetListForUser(AUserID, ASetListID: Integer;
       out ASetList: TUserSetList): Boolean;
@@ -371,6 +380,239 @@ begin
     end;
   finally
     Connection.Free;
+  end;
+end;
+
+function TUserCollectionRepository.DeleteForUser(AUserID,
+  ACollectionID: Integer): Boolean;
+begin
+  ValidateUserID(AUserID);
+  ValidateRecordID(ACollectionID, 'collection ID');
+  var Connection := NewConnection(FDatabaseFileName);
+  try
+    var Query := TFDQuery.Create(nil);
+    try
+      Query.Connection := Connection;
+      Query.SQL.Text :=
+        'DELETE FROM BSCollections ' +
+        'WHERE ID = :CollectionID AND UserID = :UserID';
+      Query.ParamByName('CollectionID').AsInteger := ACollectionID;
+      Query.ParamByName('UserID').AsInteger := AUserID;
+      Query.ExecSQL;
+      Result := Query.RowsAffected = 1;
+    finally
+      Query.Free;
+    end;
+  finally
+    Connection.Free;
+  end;
+end;
+
+function TUserCollectionRepository.SetPublicForUser(AUserID,
+  ACollectionID: Integer; AIsPublic: Boolean;
+  out ACollection: TUserCollection): Boolean;
+begin
+  ValidateUserID(AUserID);
+  ValidateRecordID(ACollectionID, 'collection ID');
+  ACollection := Default(TUserCollection);
+  var Connection := NewConnection(FDatabaseFileName);
+  try
+    var Query := TFDQuery.Create(nil);
+    try
+      Query.Connection := Connection;
+      Query.SQL.Text :=
+        'UPDATE BSCollections SET IsPublic = :IsPublic ' +
+        'WHERE ID = :CollectionID AND UserID = :UserID';
+      Query.ParamByName('IsPublic').AsInteger := Ord(AIsPublic);
+      Query.ParamByName('CollectionID').AsInteger := ACollectionID;
+      Query.ParamByName('UserID').AsInteger := AUserID;
+      Query.ExecSQL;
+      Query.SQL.Text :=
+        'SELECT ID, Name, IsPublic FROM BSCollections ' +
+        'WHERE ID = :CollectionID AND UserID = :UserID';
+      Query.ParamByName('CollectionID').AsInteger := ACollectionID;
+      Query.ParamByName('UserID').AsInteger := AUserID;
+      Query.Open;
+      if Query.Eof then
+        Exit(False);
+      ACollection.ID := Query.FieldByName('ID').AsInteger;
+      ACollection.Name := Query.FieldByName('Name').AsString;
+      ACollection.IsPublic := Query.FieldByName('IsPublic').AsInteger <> 0;
+      Result := True;
+    finally
+      Query.Free;
+    end;
+  finally
+    Connection.Free;
+  end;
+end;
+
+function TUserCollectionRepository.TryGetPublic(ACollectionID: Integer;
+  out ACollection: TUserCollection): Boolean;
+begin
+  ValidateRecordID(ACollectionID, 'collection ID');
+  ACollection := Default(TUserCollection);
+  var Connection := NewConnection(FDatabaseFileName);
+  try
+    var Query := TFDQuery.Create(nil);
+    try
+      Query.Connection := Connection;
+      Query.SQL.Text :=
+        'SELECT ID, Name, IsPublic FROM BSCollections ' +
+        'WHERE ID = :CollectionID AND IsPublic = 1';
+      Query.ParamByName('CollectionID').AsInteger := ACollectionID;
+      Query.Open;
+      Result := not Query.Eof;
+      if Result then begin
+        ACollection.ID := Query.FieldByName('ID').AsInteger;
+        ACollection.Name := Query.FieldByName('Name').AsString;
+        ACollection.IsPublic := True;
+      end;
+    finally
+      Query.Free;
+    end;
+  finally
+    Connection.Free;
+  end;
+end;
+
+function TUserCollectionRepository.ListSetListsPublic(
+  ACollectionID: Integer): TUserSetLists;
+begin
+  ValidateRecordID(ACollectionID, 'collection ID');
+  var Lists := TList<TUserSetList>.Create;
+  try
+    var Connection := NewConnection(FDatabaseFileName);
+    try
+      var Query := TFDQuery.Create(nil);
+      try
+        Query.Connection := Connection;
+        Query.SQL.Text :=
+          'SELECT l.ID, l.CollectionID, l.Name, l.Description, ' +
+          'l.UseInCollection, l.SortIndex FROM BSSetLists l ' +
+          'JOIN BSCollections c ON c.ID = l.CollectionID ' +
+          'WHERE l.CollectionID = :CollectionID AND c.IsPublic = 1 ' +
+          'ORDER BY l.SortIndex, l.ID';
+        Query.ParamByName('CollectionID').AsInteger := ACollectionID;
+        Query.Open;
+        while not Query.Eof do begin
+          Lists.Add(SetListFromQuery(Query));
+          Query.Next;
+        end;
+        Result := Lists.ToArray;
+      finally
+        Query.Free;
+      end;
+    finally
+      Connection.Free;
+    end;
+  finally
+    Lists.Free;
+  end;
+end;
+
+function TUserCollectionRepository.ListSetsPublic(
+  ASetListID: Integer): TCollectionSets;
+begin
+  ValidateRecordID(ASetListID, 'set list ID');
+  var Items := TList<TCollectionSet>.Create;
+  try
+    var Connection := NewConnection(FDatabaseFileName);
+    try
+      var Query := TFDQuery.Create(nil);
+      try
+        Query.Connection := Connection;
+        Query.SQL.Text :=
+          'SELECT s.ID, s.BSSetListID, s.set_num, s.Built, ' +
+          's.HaveSpareParts, s.Notes FROM BSSets s ' +
+          'JOIN BSSetLists l ON l.ID = s.BSSetListID ' +
+          'JOIN BSCollections c ON c.ID = l.CollectionID ' +
+          'WHERE s.BSSetListID = :SetListID AND c.IsPublic = 1 ' +
+          'ORDER BY s.ID';
+        Query.ParamByName('SetListID').AsInteger := ASetListID;
+        Query.Open;
+        while not Query.Eof do begin
+          Items.Add(CollectionSetFromQuery(Query));
+          Query.Next;
+        end;
+        Result := Items.ToArray;
+      finally
+        Query.Free;
+      end;
+    finally
+      Connection.Free;
+    end;
+  finally
+    Items.Free;
+  end;
+end;
+
+function TUserCollectionRepository.ListPartListsPublic(
+  ACollectionID: Integer): TUserPartLists;
+begin
+  ValidateRecordID(ACollectionID, 'collection ID');
+  var Lists := TList<TUserPartList>.Create;
+  try
+    var Connection := NewConnection(FDatabaseFileName);
+    try
+      var Query := TFDQuery.Create(nil);
+      try
+        Query.Connection := Connection;
+        Query.SQL.Text :=
+          'SELECT l.ID, l.CollectionID, l.Name, l.SortIndex ' +
+          'FROM BSPartLists l JOIN BSCollections c ON c.ID = l.CollectionID ' +
+          'WHERE l.CollectionID = :CollectionID AND c.IsPublic = 1 ' +
+          'ORDER BY l.SortIndex, l.ID';
+        Query.ParamByName('CollectionID').AsInteger := ACollectionID;
+        Query.Open;
+        while not Query.Eof do begin
+          Lists.Add(PartListFromQuery(Query));
+          Query.Next;
+        end;
+        Result := Lists.ToArray;
+      finally
+        Query.Free;
+      end;
+    finally
+      Connection.Free;
+    end;
+  finally
+    Lists.Free;
+  end;
+end;
+
+function TUserCollectionRepository.ListLoosePartsPublic(
+  APartListID: Integer): TLooseParts;
+begin
+  ValidateRecordID(APartListID, 'part list ID');
+  var Items := TList<TLoosePart>.Create;
+  try
+    var Connection := NewConnection(FDatabaseFileName);
+    try
+      var Query := TFDQuery.Create(nil);
+      try
+        Query.Connection := Connection;
+        Query.SQL.Text :=
+          'SELECT p.ID, p.BSPartListID, p.Part_num, p.color_id, p.quantity ' +
+          'FROM BSLooseParts p JOIN BSPartLists l ON l.ID = p.BSPartListID ' +
+          'JOIN BSCollections c ON c.ID = l.CollectionID ' +
+          'WHERE p.BSPartListID = :PartListID AND c.IsPublic = 1 ' +
+          'ORDER BY p.ID';
+        Query.ParamByName('PartListID').AsInteger := APartListID;
+        Query.Open;
+        while not Query.Eof do begin
+          Items.Add(LoosePartFromQuery(Query));
+          Query.Next;
+        end;
+        Result := Items.ToArray;
+      finally
+        Query.Free;
+      end;
+    finally
+      Connection.Free;
+    end;
+  finally
+    Items.Free;
   end;
 end;
 
